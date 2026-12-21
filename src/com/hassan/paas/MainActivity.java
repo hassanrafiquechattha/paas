@@ -286,9 +286,9 @@ public class MainActivity extends Activity {
     private void ensurePermissions() {
         List<String> ask = new ArrayList<>();
         if (Build.VERSION.SDK_INT >= 31) {
-            for (String p : new String[]{Manifest.permission.BLUETOOTH_CONNECT,
-                    Manifest.permission.BLUETOOTH_SCAN,
-                    Manifest.permission.BLUETOOTH_ADVERTISE}) {
+            for (String p : new String[]{"android.permission.BLUETOOTH_CONNECT",
+                    "android.permission.BLUETOOTH_SCAN",
+                    "android.permission.BLUETOOTH_ADVERTISE"}) {
                 if (checkSelfPermission(p) != PackageManager.PERMISSION_GRANTED) ask.add(p);
             }
         } else if (Build.VERSION.SDK_INT >= 23
