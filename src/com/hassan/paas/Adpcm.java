@@ -1,4 +1,4 @@
-package com.hassan.chatfast.nearby;
+package com.hassan.paas;
 
 /** IMA-ADPCM codec: 16-bit PCM -> 4-bit nibbles. 16 kHz mono = 64 kbps. */
 final class Adpcm {

@@ -12,7 +12,7 @@ rm -rf "$OUT" && mkdir -p "$OUT/classes"
 
 # Compile Java against android.jar (minSdk 26, target 34).
 javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR" -d "$OUT/classes" \
-  src/com/hassan/chatfast/nearby/*.java
+  src/com/hassan/paas/*.java
 
 # Dex.
 "$BT/d8" --lib "$JAR" --min-api 21 --output "$OUT" \
@@ -22,8 +22,8 @@ javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR" -d "$OUT/classes" \
 "$BT/aapt2" compile --dir res -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$JAR" "$OUT/res.zip" \
   --manifest AndroidManifest.xml \
-  --min-sdk-version 21 --target-sdk-version 34 \
-  --version-code 3 --version-name 0.2.1
+  --min-sdk-version 21 --target-sdk-version 28 \
+  --version-code 4 --version-name 0.2.2
 cd "$OUT" && zip -q unsigned.apk classes.dex && cd ..
 "$BT/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 if [ ! -f debug.keystore ]; then
