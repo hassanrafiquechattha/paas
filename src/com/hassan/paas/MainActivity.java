@@ -66,6 +66,8 @@ public class MainActivity extends Activity {
     private ArrayAdapter<String> messages;
     private final List<BluetoothDevice> bonded = new ArrayList<>();
     private final Set<String> nearbyFound = new HashSet<>();
+    private final java.util.Map<String, BluetoothDevice> foundDevices =
+            new java.util.LinkedHashMap<>();
     private BluetoothAdapter adapter;
     private volatile DataOutputStream out;
     private volatile Crypto crypto;
@@ -80,11 +82,24 @@ public class MainActivity extends Activity {
     private FileOutputStream incomingStream;
     private long incomingLeft;
 
-    // Discovery marks bonded phones that are actually in range: "paas hai".
+    // Live discovery: every found device shows at once, bonded or not.
     private final BroadcastReceiver foundReceiver = new BroadcastReceiver() {
         @Override public void onReceive(Context c, Intent intent) {
-            BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
-            if (d != null && nearbyFound.add(d.getAddress())) refreshContacts();
+            String action = intent.getAction();
+            if (BluetoothDevice.ACTION_FOUND.equals(action)) {
+                BluetoothDevice d = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+                if (d != null) {
+                    nearbyFound.add(d.getAddress());
+                    foundDevices.put(d.getAddress(), d);
+                    refreshContacts();
+                }
+            } else if (BluetoothAdapter.ACTION_DISCOVERY_FINISHED.equals(action)) {
+                toast("Scan khatam — " + foundDevices.size() + " device mile");
+                refreshContacts();
+            } else if (BluetoothDevice.ACTION_BOND_STATE_CHANGED.equals(action)
+                    || BluetoothAdapter.ACTION_STATE_CHANGED.equals(action)) {
+                refreshContacts();
+            }
         }
     };
 
@@ -92,8 +107,12 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
         adapter = BluetoothAdapter.getDefaultAdapter();
         getWindow().setStatusBarColor(GREEN);
-        registerReceiver(foundReceiver,
-                new IntentFilter(BluetoothDevice.ACTION_FOUND));
+        IntentFilter filter = new IntentFilter();
+        filter.addAction(BluetoothDevice.ACTION_FOUND);
+        filter.addAction(BluetoothAdapter.ACTION_DISCOVERY_FINISHED);
+        filter.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+        filter.addAction(BluetoothAdapter.ACTION_STATE_CHANGED);
+        registerReceiver(foundReceiver, filter);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -160,12 +179,7 @@ public class MainActivity extends Activity {
         wait.setOnClickListener(v -> { ensurePermissions(); listen(); });
         actions.addView(wait, new LinearLayout.LayoutParams(0, -2, 1));
         Button scan = pillButton("Scan — kaun paas hai", GREEN);
-        scan.setOnClickListener(v -> {
-            ensurePermissions();
-            nearbyFound.clear();
-            if (adapter != null) adapter.startDiscovery();
-            toast("Scan chal raha hai…");
-        });
+        scan.setOnClickListener(v -> startScan());
         actions.addView(scan, new LinearLayout.LayoutParams(0, -2, 1));
         root.addView(actions);
 
@@ -215,6 +229,42 @@ public class MainActivity extends Activity {
         setContentView(root);
         ensurePermissions();
         refreshContacts();
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        refreshContacts();
+    }
+
+    @Override public void onRequestPermissionsResult(
+            int code, String[] permissions, int[] results) {
+        super.onRequestPermissionsResult(code, permissions, results);
+        refreshContacts();
+    }
+
+    private void startScan() {
+        ensurePermissions();
+        if (adapter == null || !adapter.isEnabled()) {
+            toast("Bluetooth on karo, phir Scan dabao");
+            return;
+        }
+        // Android 9: discovery results need Location services ON too.
+        android.location.LocationManager lm = (android.location.LocationManager)
+                getSystemService(Context.LOCATION_SERVICE);
+        if (Build.VERSION.SDK_INT < 31 && lm != null
+                && !lm.isProviderEnabled(android.location.LocationManager.GPS_PROVIDER)
+                && !lm.isProviderEnabled(android.location.LocationManager.NETWORK_PROVIDER)) {
+            toast("Location (GPS) on karo — Android scan ke liye mangta hai");
+            startActivity(new Intent(android.provider.Settings.ACTION_LOCATION_SOURCE_SETTINGS));
+            return;
+        }
+        nearbyFound.clear();
+        foundDevices.clear();
+        refreshContacts();
+        adapter.cancelDiscovery();
+        boolean started = adapter.startDiscovery();
+        toast(started ? "Scan chal raha hai…" : "Scan start nahi hua, dobara dabao");
+        timer.postDelayed(this::refreshContacts, 15000);
     }
 
     @Override protected void onDestroy() {
@@ -278,6 +328,39 @@ public class MainActivity extends Activity {
                     else startOutgoingCall();
                 });
                 row.addView(call);
+                contactsBox.addView(row);
+            }
+            // Live scan results, including unpaired phones.
+            java.util.Set<String> bondedAddresses = new HashSet<>();
+            for (BluetoothDevice d : bonded) bondedAddresses.add(d.getAddress());
+            boolean headerShown = false;
+            for (BluetoothDevice device : foundDevices.values()) {
+                if (bondedAddresses.contains(device.getAddress())) continue;
+                if (!headerShown) {
+                    TextView head = new TextView(this);
+                    head.setText("Scan mein mile (pair nahi)");
+                    head.setTypeface(Typeface.DEFAULT_BOLD);
+                    head.setPadding(40, 20, 40, 8);
+                    contactsBox.addView(head);
+                    headerShown = true;
+                }
+                LinearLayout row = new LinearLayout(this);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(32, 12, 16, 12);
+                row.setBackgroundColor(Color.WHITE);
+                TextView name = new TextView(this);
+                String label = device.getName();
+                name.setText((label == null ? device.getAddress() : label) + "  • paas hai ✓");
+                name.setTextSize(17);
+                row.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
+                Button pair = pillButton("Pair + Msg", GREEN);
+                pair.setOnClickListener(v -> {
+                    ensurePermissions();
+                    device.createBond();
+                    toast("Pairing shuru — doosre phone par accept karo");
+                    timer.postDelayed(this::refreshContacts, 4000);
+                });
+                row.addView(pair);
                 contactsBox.addView(row);
             }
         });
