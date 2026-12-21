@@ -175,8 +175,14 @@ public class MainActivity extends Activity {
 
         LinearLayout actions = new LinearLayout(this);
         actions.setPadding(24, 16, 24, 0);
-        Button wait = pillButton("Wait for connection", GREEN_LIGHT);
-        wait.setOnClickListener(v -> { ensurePermissions(); listen(); });
+        Button wait = pillButton("Mujhe visible karo", GREEN_LIGHT);
+        wait.setOnClickListener(v -> {
+            ensurePermissions();
+            Intent d = new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE);
+            d.putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300);
+            startActivity(d);
+            listen();
+        });
         actions.addView(wait, new LinearLayout.LayoutParams(0, -2, 1));
         Button scan = pillButton("Scan — kaun paas hai", GREEN);
         scan.setOnClickListener(v -> startScan());
@@ -229,11 +235,15 @@ public class MainActivity extends Activity {
         setContentView(root);
         ensurePermissions();
         refreshContacts();
+        listen();
+        setStatus("Ready — paired contact par Msg ya Call dabao. "
+                + "Doosra phone bhi Paas khole, bas.");
     }
 
     @Override protected void onResume() {
         super.onResume();
         refreshContacts();
+        listen();
     }
 
     @Override public void onRequestPermissionsResult(
@@ -330,39 +340,6 @@ public class MainActivity extends Activity {
                 row.addView(call);
                 contactsBox.addView(row);
             }
-            // Live scan results, including unpaired phones.
-            java.util.Set<String> bondedAddresses = new HashSet<>();
-            for (BluetoothDevice d : bonded) bondedAddresses.add(d.getAddress());
-            boolean headerShown = false;
-            for (BluetoothDevice device : foundDevices.values()) {
-                if (bondedAddresses.contains(device.getAddress())) continue;
-                if (!headerShown) {
-                    TextView head = new TextView(this);
-                    head.setText("Scan mein mile (pair nahi)");
-                    head.setTypeface(Typeface.DEFAULT_BOLD);
-                    head.setPadding(40, 20, 40, 8);
-                    contactsBox.addView(head);
-                    headerShown = true;
-                }
-                LinearLayout row = new LinearLayout(this);
-                row.setGravity(Gravity.CENTER_VERTICAL);
-                row.setPadding(32, 12, 16, 12);
-                row.setBackgroundColor(Color.WHITE);
-                TextView name = new TextView(this);
-                String label = device.getName();
-                name.setText((label == null ? device.getAddress() : label) + "  • paas hai ✓");
-                name.setTextSize(17);
-                row.addView(name, new LinearLayout.LayoutParams(0, -2, 1));
-                Button pair = pillButton("Pair + Msg", GREEN);
-                pair.setOnClickListener(v -> {
-                    ensurePermissions();
-                    device.createBond();
-                    toast("Pairing shuru — doosre phone par accept karo");
-                    timer.postDelayed(this::refreshContacts, 4000);
-                });
-                row.addView(pair);
-                contactsBox.addView(row);
-            }
         });
     }
 
@@ -393,21 +370,24 @@ public class MainActivity extends Activity {
         return false;
     }
 
+    private volatile boolean listening;
+
+    /** Always-on listener: app khulte hi doosra phone connect kar sakta hai. */
     private void listen() {
-        Intent discoverable = new Intent(BluetoothAdapter.ACTION_REQUEST_DISCOVERABLE);
-        discoverable.putExtra(BluetoothAdapter.EXTRA_DISCOVERABLE_DURATION, 300);
-        startActivity(discoverable);
-        setStatus("Waiting… doosra phone contact par Msg ya Call dabaye.");
+        if (listening || adapter == null) return;
+        listening = true;
         new Thread(() -> {
-            try (BluetoothServerSocket server =
-                         adapter.listenUsingRfcommWithServiceRecord("ChatFastNearby", SERVICE)) {
-                BluetoothSocket socket = server.accept();
-                peerName = socket.getRemoteDevice().getName();
-                serve(socket);
-            } catch (Exception e) {
-                setStatus("Listen failed: " + e.getMessage());
+            while (listening) {
+                try (BluetoothServerSocket server =
+                             adapter.listenUsingRfcommWithServiceRecord("Paas", SERVICE)) {
+                    BluetoothSocket socket = server.accept();
+                    peerName = socket.getRemoteDevice().getName();
+                    serve(socket); // blocks until disconnect, then listen again
+                } catch (Exception e) {
+                    try { Thread.sleep(2000); } catch (InterruptedException ignored) {}
+                }
             }
-        }).start();
+        }, "paas-listen").start();
     }
 
     private void connect(BluetoothDevice device, boolean callAfter) {
@@ -479,6 +459,16 @@ public class MainActivity extends Activity {
     }
 
     private void beginCallAudio() {
+        // Loudspeaker routing: voice-communication usage alone lands on the
+        // quiet earpiece on Samsung phones.
+        android.media.AudioManager am = (android.media.AudioManager)
+                getSystemService(Context.AUDIO_SERVICE);
+        if (am != null) {
+            am.setMode(android.media.AudioManager.MODE_IN_COMMUNICATION);
+            am.setSpeakerphoneOn(true);
+            am.setStreamVolume(android.media.AudioManager.STREAM_VOICE_CALL,
+                    am.getStreamMaxVolume(android.media.AudioManager.STREAM_VOICE_CALL), 0);
+        }
         inCall = true;
         calling = false;
         callStartedAt = System.currentTimeMillis();
@@ -503,6 +493,12 @@ public class MainActivity extends Activity {
         inCall = false;
         calling = false;
         if (callAudio != null) { callAudio.stop(); callAudio = null; }
+        android.media.AudioManager am = (android.media.AudioManager)
+                getSystemService(Context.AUDIO_SERVICE);
+        if (am != null) {
+            am.setSpeakerphoneOn(false);
+            am.setMode(android.media.AudioManager.MODE_NORMAL);
+        }
         hideCallPanel();
     }
 

@@ -17,8 +17,8 @@ import java.util.concurrent.TimeUnit;
 final class CallAudio {
     interface Sender { boolean send(byte[] adpcm); }
 
-    private static final int RATE = 16000;
-    private static final int FRAME = 320; // 20 ms of audio per frame
+    private static final int RATE = 24000;
+    private static final int FRAME = 480; // 20 ms of audio per frame
 
     private final Sender sender;
     private final Adpcm encoder = new Adpcm();
@@ -67,6 +67,11 @@ final class CallAudio {
         while (running) {
             int n = record.read(buf, 0, FRAME);
             if (n <= 0) continue;
+            // Mic gain x2 with soft clipping: phone mics record quiet.
+            for (int i = 0; i < n; i++) {
+                int v = buf[i] * 2;
+                buf[i] = (short) Math.max(-32768, Math.min(32767, v));
+            }
             // Muted: send encoded silence so the peer's timing stays smooth.
             sender.send(encoder.encode(muted ? silence : buf, n));
         }
@@ -87,6 +92,7 @@ final class CallAudio {
                 .setBufferSizeInBytes(Math.max(min, FRAME * 8))
                 .setTransferMode(AudioTrack.MODE_STREAM)
                 .build();
+        track.setVolume(1.0f);
         track.play();
         // Pre-buffer ~140 ms so Bluetooth jitter does not chop the voice.
         try {
