@@ -15,15 +15,15 @@ javac -encoding UTF-8 -source 8 -target 8 -classpath "$JAR" -d "$OUT/classes" \
   src/com/hassan/chatfast/nearby/*.java
 
 # Dex.
-"$BT/d8" --lib "$JAR" --min-api 26 --output "$OUT" \
+"$BT/d8" --lib "$JAR" --min-api 21 --output "$OUT" \
   $(find "$OUT/classes" -name '*.class')
 
 # Link manifest into an unsigned APK, add dex, align, sign (debug key).
 "$BT/aapt2" compile --dir res -o "$OUT/res.zip"
 "$BT/aapt2" link -o "$OUT/unsigned.apk" -I "$JAR" "$OUT/res.zip" \
   --manifest AndroidManifest.xml \
-  --min-sdk-version 26 --target-sdk-version 34 \
-  --version-code 2 --version-name 0.2.0
+  --min-sdk-version 21 --target-sdk-version 34 \
+  --version-code 3 --version-name 0.2.1
 cd "$OUT" && zip -q unsigned.apk classes.dex && cd ..
 "$BT/zipalign" -f 4 "$OUT/unsigned.apk" "$OUT/aligned.apk"
 if [ ! -f debug.keystore ]; then
@@ -32,6 +32,7 @@ if [ ! -f debug.keystore ]; then
     -validity 10000 -dname "CN=ChatFast Nearby Debug,O=Hassan,C=PK"
 fi
 "$BT/apksigner" sign --ks debug.keystore --ks-pass pass:android \
+  --v1-signing-enabled true --v2-signing-enabled true \
   --out chatfast-nearby-debug.apk "$OUT/aligned.apk"
 "$BT/apksigner" verify --print-certs chatfast-nearby-debug.apk
 ls -lh chatfast-nearby-debug.apk
