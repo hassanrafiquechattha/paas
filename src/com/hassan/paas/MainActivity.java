@@ -26,6 +26,7 @@ import android.media.Ringtone;
 import android.media.RingtoneManager;
 import android.media.ToneGenerator;
 import android.provider.OpenableColumns;
+import android.util.Log;
 import android.view.Gravity;
 import android.view.View;
 import android.widget.Button;
@@ -39,9 +40,15 @@ import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.File;
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.Deque;
+import java.util.LinkedHashSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -52,7 +59,8 @@ import java.util.UUID;
  * two paired phones with no internet. Every session is end-to-end
  * encrypted (ephemeral ECDH + AES-256-GCM); compare the safety number
  * aloud. Frame types: 1 text, 2-4 file, 5 call request, 6 accept,
- * 7 reject, 8 end, 9 call audio (IMA-ADPCM).
+ * 7 reject, 8 end, 9 call audio (IMA-ADPCM), 10 text delivered ack.
+ * Old versions ignore type 10, so acks degrade gracefully.
  */
 public class MainActivity extends Activity {
     private static final UUID SERVICE =
@@ -94,7 +102,12 @@ public class MainActivity extends Activity {
     private final Handler timer = new Handler(Looper.getMainLooper());
     private File incomingFile;
     private FileOutputStream incomingStream;
-    private long incomingLeft;
+    private long incomingExpected;
+    private long incomingGot;
+    private volatile boolean fileSending;
+    private final Deque<Long> connectTimes = new ArrayDeque<>();
+    private final Deque<TextView> pendingAcks = new ArrayDeque<>();
+    private final Object sendOrder = new Object(); // text order = ack order
 
     // Live discovery: every found device shows at once, bonded or not.
     private final BroadcastReceiver foundReceiver = new BroadcastReceiver() {
@@ -248,10 +261,20 @@ public class MainActivity extends Activity {
             String text = input.getText().toString().trim();
             if (!text.isEmpty()) {
                 input.setText("");
+                TextView bubble = addMessage(text + "  \u2026", 1); // optimistic
                 new Thread(() -> {
-                    if (sendFrame(1, text.getBytes(StandardCharsets.UTF_8))) {
-                        addMessage(text, 1);
+                    boolean ok;
+                    synchronized (sendOrder) {
+                        ok = sendFrame(1, text.getBytes(StandardCharsets.UTF_8));
+                        if (ok) synchronized (pendingAcks) { pendingAcks.add(bubble); }
                     }
+                    runOnUiThread(() -> {
+                        // Ack may beat this; only replace the pending marker.
+                        if (bubble.getText().toString().endsWith("  \u2026")) {
+                            bubble.setText(text + (ok ? "  \u2713"
+                                    : "  \u2717 failed, dobara bhejo"));
+                        }
+                    });
                 }).start();
             }
         });
@@ -537,18 +560,56 @@ public class MainActivity extends Activity {
         peerName = device.getName();
         setStatus("Connecting to " + peerName + "…");
         new Thread(() -> {
-            try {
-                adapter.cancelDiscovery();
-                BluetoothSocket socket =
-                        device.createRfcommSocketToServiceRecord(SERVICE);
-                socket.connect();
-                serve(socket);
-            } catch (Exception e) {
-                pendingCall = false;
-                setStatus("Connect failed: " + e.getMessage()
-                        + " — doosra phone 'Wait' par hai?");
+            // Circuit-breaker style: 3 tries, 1 s / 2 s backoff, 15 s cap each
+            // (BluetoothSocket.connect() has no timeout of its own).
+            for (int attempt = 1; attempt <= 3; attempt++) {
+                BluetoothSocket socket = null;
+                java.util.concurrent.atomic.AtomicBoolean done =
+                        new java.util.concurrent.atomic.AtomicBoolean();
+                try {
+                    adapter.cancelDiscovery();
+                    socket = device.createRfcommSocketToServiceRecord(SERVICE);
+                    final BluetoothSocket s = socket;
+                    new Thread(() -> {
+                        try { Thread.sleep(15000); } catch (InterruptedException ignored) {}
+                        if (!done.get()) try { s.close(); } catch (Exception ignored) {}
+                    }).start();
+                    long t0 = System.currentTimeMillis();
+                    socket.connect();
+                    done.set(true);
+                    recordConnect(System.currentTimeMillis() - t0);
+                    serve(socket);
+                    return;
+                } catch (Exception e) {
+                    done.set(true);
+                    Log.i("Paas", "connect_fail attempt=" + attempt
+                            + " err=" + e.getClass().getSimpleName());
+                    if (socket != null) try { socket.close(); } catch (Exception ignored) {}
+                    if (attempt < 3) {
+                        setStatus("Connect nahi hua, dobara try " + (attempt + 1) + "/3…");
+                        try { Thread.sleep(attempt * 1000L); }
+                        catch (InterruptedException ignored) {}
+                    } else {
+                        pendingCall = false;
+                        setStatus("Connect failed: " + e.getMessage()
+                                + " — doosra phone par Paas khula hai?");
+                    }
+                }
             }
         }).start();
+    }
+
+    /** Structured log only: timings and event names, never message contents. */
+    private void recordConnect(long ms) {
+        synchronized (connectTimes) {
+            connectTimes.addLast(ms);
+            while (connectTimes.size() > 20) connectTimes.removeFirst();
+            List<Long> sorted = new ArrayList<>(connectTimes);
+            Collections.sort(sorted);
+            long p95 = sorted.get((int) Math.ceil(sorted.size() * 0.95) - 1);
+            Log.i("Paas", "connect_ms=" + ms + " p95_ms=" + p95
+                    + " n=" + sorted.size());
+        }
     }
 
     /** Handshake, then the encrypted frame loop. Worker thread. */
@@ -556,33 +617,75 @@ public class MainActivity extends Activity {
         try {
             DataInputStream in = new DataInputStream(socket.getInputStream());
             DataOutputStream output = new DataOutputStream(socket.getOutputStream());
+            // Handshake must finish in 10 s or the socket is closed: a silent
+            // nearby device must not hold the listener forever.
+            java.util.concurrent.atomic.AtomicBoolean handshaken =
+                    new java.util.concurrent.atomic.AtomicBoolean();
+            new Thread(() -> {
+                try { Thread.sleep(10000); } catch (InterruptedException ignored) {}
+                if (!handshaken.get()) try { socket.close(); } catch (Exception ignored) {}
+            }).start();
             Crypto session = new Crypto();
             byte[] mine = session.publicKey();
             output.writeInt(mine.length);
             output.write(mine);
             output.flush();
-            byte[] peer = new byte[in.readInt()];
+            int keyLen = in.readInt();
+            if (keyLen < 1 || keyLen > 1024) throw new IOException("bad key size");
+            byte[] peer = new byte[keyLen];
             in.readFully(peer);
             String safety = session.handshake(peer);
+            handshaken.set(true);
             crypto = session;
             out = output;
+            Log.i("Paas", "connected encrypted=1");
             setStatus("Connected + encrypted: " + peerName
                     + "\nSafety number (bol kar milao): " + safety);
             if (pendingCall) {
                 pendingCall = false;
                 startOutgoingCall();
             }
+            LinkedHashSet<Integer> seen = new LinkedHashSet<>(); // anti-replay
+            long windowStart = System.currentTimeMillis();
+            int windowFrames = 0;
             while (true) {
-                byte[] frame = new byte[in.readInt()];
+                int len = in.readInt();
+                // Cap before allocating: file chunks are 16 KB, audio ~240 B.
+                if (len < 29 || len > 262144) throw new IOException("bad frame size");
+                byte[] frame = new byte[len];
                 in.readFully(frame);
+                long now = System.currentTimeMillis();
+                if (now - windowStart >= 1000) { windowStart = now; windowFrames = 0; }
+                // Call audio is 50 frames/s; 150/s leaves room, stops floods.
+                if (++windowFrames > 150) throw new IOException("rate limit");
+                // Identical ciphertext again = replay (fresh IV every send).
+                if (!seen.add(Arrays.hashCode(frame))) {
+                    Log.i("Paas", "replay_frame_dropped");
+                    continue;
+                }
+                if (seen.size() > 512) seen.remove(seen.iterator().next());
                 handle(session.decrypt(frame));
             }
         } catch (Exception e) {
+            Log.i("Paas", "disconnected err=" + e.getClass().getSimpleName());
+            dropPartialFile();
             endCall(false);
             out = null;
             crypto = null;
+            synchronized (pendingAcks) { pendingAcks.clear(); }
             setStatus("Disconnected: " + e.getMessage());
         }
+    }
+
+    /** Disconnect mid-file: close and delete the partial, never claim saved. */
+    private void dropPartialFile() {
+        if (incomingStream == null) return;
+        try { incomingStream.close(); } catch (Exception ignored) {}
+        incomingStream = null;
+        if (incomingFile != null && incomingFile.delete()) {
+            addMessage("File adhoori reh gayi — delete kar di", 2);
+        }
+        incomingFile = null;
     }
 
     // --- Call signaling + audio ---
@@ -661,7 +764,11 @@ public class MainActivity extends Activity {
             muteButton.setText("Mute");
             speakerOn = true;
             speakerButton.setText("Speaker");
-            callOverlay.setVisibility(View.VISIBLE);
+            if (callOverlay.getVisibility() != View.VISIBLE) {
+                callOverlay.setAlpha(0f);
+                callOverlay.setVisibility(View.VISIBLE);
+                callOverlay.animate().alpha(1f).setDuration(200).start();
+            }
             callOverlay.bringToFront();
         });
     }
@@ -715,22 +822,57 @@ public class MainActivity extends Activity {
     // --- Frames ---
 
     private void handle(byte[] payload) throws Exception {
+        if (payload.length == 0) return;
         int type = payload[0];
         if (type == 1) {
             addMessage(new String(payload, 1, payload.length - 1,
                     StandardCharsets.UTF_8), 0);
+            new Thread(() -> sendFrame(10, new byte[0])).start(); // delivered ack
+        } else if (type == 10) { // peer got our oldest unacked text
+            TextView bubble;
+            synchronized (pendingAcks) { bubble = pendingAcks.pollFirst(); }
+            if (bubble != null) runOnUiThread(() -> {
+                String t = bubble.getText().toString();
+                if (t.endsWith("  \u2713") || t.endsWith("  \u2026")) {
+                    bubble.setText(t.substring(0, t.length() - 1) + "\u2713\u2713");
+                }
+            });
         } else if (type == 2) {
             String meta = new String(payload, 1, payload.length - 1, StandardCharsets.UTF_8);
             int split = meta.lastIndexOf('\n');
+            long size;
+            try { size = Long.parseLong(meta.substring(split + 1)); }
+            catch (Exception e) { size = -1; }
+            if (split <= 0 || size < 0 || size > 1000000000L) {
+                addMessage("File reject: size theek nahi", 2);
+                return;
+            }
+            dropPartialFile(); // a new file supersedes any unfinished one
             String name = new File(meta.substring(0, split)).getName();
-            incomingLeft = Long.parseLong(meta.substring(split + 1));
-            incomingFile = new File(getExternalFilesDir(null), name);
+            if (name.isEmpty() || name.equals(".") || name.equals("..")) name = "file";
+            File dir = getExternalFilesDir(null);
+            incomingFile = new File(dir, name);
+            for (int i = 1; incomingFile.exists(); i++) { // never overwrite
+                int dot = name.lastIndexOf('.');
+                String alt = dot > 0 ? name.substring(0, dot) + " (" + i + ")"
+                        + name.substring(dot) : name + " (" + i + ")";
+                incomingFile = new File(dir, alt);
+            }
+            incomingExpected = size;
+            incomingGot = 0;
             incomingStream = new FileOutputStream(incomingFile);
-            addMessage("File aa rahi hai: " + name + " (" + incomingLeft + " bytes)", 2);
+            addMessage("File aa rahi hai: " + incomingFile.getName()
+                    + " (" + size + " bytes)", 2);
         } else if (type == 3 && incomingStream != null) {
-            incomingStream.write(payload, 1, payload.length - 1);
-            incomingLeft -= payload.length - 1;
-            if (incomingLeft <= 0) finishIncoming();
+            int chunk = payload.length - 1;
+            if (incomingGot + chunk > incomingExpected) { // more than promised
+                dropPartialFile();
+                addMessage("File size mismatch — delete kar di", 2);
+                return;
+            }
+            incomingStream.write(payload, 1, chunk);
+            incomingGot += chunk;
+            if (incomingGot == incomingExpected) finishIncoming();
         } else if (type == 4 && incomingStream != null) {
             finishIncoming();
         } else if (type == 5) { // incoming call
@@ -753,10 +895,19 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Saved only when received bytes exactly match the promised size. */
     private void finishIncoming() throws Exception {
         incomingStream.close();
         incomingStream = null;
-        addMessage("File saved: " + incomingFile.getAbsolutePath(), 2);
+        if (incomingGot == incomingExpected) {
+            Log.i("Paas", "file_saved bytes=" + incomingGot);
+            addMessage("File saved: " + incomingFile.getAbsolutePath(), 2);
+        } else {
+            incomingFile.delete();
+            addMessage("File adhoori (" + incomingGot + "/" + incomingExpected
+                    + " bytes) — delete kar di, dobara bhejo", 2);
+        }
+        incomingFile = null;
     }
 
     private boolean sendFrame(int type, byte[] body) {
@@ -785,6 +936,8 @@ public class MainActivity extends Activity {
         super.onActivityResult(request, result, data);
         if (request != PICK_FILE || result != RESULT_OK || data == null) return;
         Uri uri = data.getData();
+        if (fileSending) { toast("Ek file pehle se ja rahi hai"); return; }
+        fileSending = true;
         new Thread(() -> {
             try {
                 String name = "file";
@@ -804,20 +957,30 @@ public class MainActivity extends Activity {
                         while ((n = in.read(buf)) > 0) size += n;
                     }
                 }
-                sendFrame(2, (name + "\n" + size).getBytes(StandardCharsets.UTF_8));
+                if (!sendFrame(2, (name + "\n" + size)
+                        .getBytes(StandardCharsets.UTF_8))) {
+                    throw new IOException("not connected");
+                }
                 try (InputStream in = getContentResolver().openInputStream(uri)) {
                     byte[] buf = new byte[16384];
                     int n;
                     while ((n = in.read(buf)) > 0) {
                         byte[] chunk = new byte[n];
                         System.arraycopy(buf, 0, chunk, 0, n);
-                        sendFrame(3, chunk);
+                        if (!sendFrame(3, chunk)) {
+                            throw new IOException("connection toot gayi");
+                        }
                     }
                 }
-                sendFrame(4, new byte[0]);
+                if (!sendFrame(4, new byte[0])) {
+                    throw new IOException("connection toot gayi");
+                }
+                Log.i("Paas", "file_sent bytes=" + size);
                 addMessage("File bheji: " + name, 2);
             } catch (Exception e) {
                 setStatus("File send failed: " + e.getMessage());
+            } finally {
+                fileSending = false;
             }
         }).start();
     }
@@ -826,9 +989,14 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> status.setText(text));
     }
 
-    /** kind: 1 = mine (right, green), 0 = theirs (left, white), 2 = system. */
-    private void addMessage(String text, int kind) {
-        runOnUiThread(() -> {
+    /** kind: 1 = mine (right, green), 0 = theirs (left, white), 2 = system.
+     *  Returns the bubble when already on the UI thread, else null. */
+    private TextView addMessage(String text, int kind) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            runOnUiThread(() -> addMessage(text, kind));
+            return null;
+        }
+        {
             TextView bubble = new TextView(this);
             bubble.setText(text);
             bubble.setTextSize(15);
@@ -853,7 +1021,8 @@ public class MainActivity extends Activity {
             bubble.setLayoutParams(lp);
             chatBox.addView(bubble);
             chatScroll.post(() -> chatScroll.fullScroll(View.FOCUS_DOWN));
-        });
+            return bubble;
+        }
     }
 
     private void toast(String text) {

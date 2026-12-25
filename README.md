@@ -38,10 +38,25 @@ contacts; when one is near, call or message it, end-to-end encrypted.
 - Both phones need this app; no iPhone version.
 - Verified by compile + APK signing checks only; first real test is
   two physical phones.
-- minSdk 26 (Android 8+), targetSdk 34.
+- minSdk 21, targetSdk 28 (old phones, low storage: APK stays ~57 KB).
+
+## Reliability / safety guards
+
+- Frame and handshake-key sizes are capped before allocating, incoming
+  frames are rate-limited, and replayed ciphertext is dropped.
+- Connect retries 3x with backoff and a 15 s cap; handshake must finish
+  in 10 s. Connect latency (with p95) is logged under tag `Paas` —
+  event names and timings only, never message contents.
+- A received file is "saved" only when its bytes exactly match the
+  promised size; partial/mismatched files are deleted, existing files
+  are never overwritten, and one file sends at a time.
+- Sent texts show optimistically: `…` sending, `✓` written to Bluetooth,
+  `✓✓` when the other phone acks (older versions simply never ack).
 
 ## Build
 
 `bash build.sh` — manual aapt2/javac/d8/zipalign/apksigner pipeline,
 no Gradle. Needs JDK 17 + Android platform 34 + build-tools 34 in
 `~/workspace/android-sdk` (or set `ANDROID_SDK`).
+
+JVM tests for crypto/ADPCM: see the header of `tests/PaasTest.java`.
